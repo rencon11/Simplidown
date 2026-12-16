@@ -26,3 +26,14 @@ jobs:
           name: ${{ github.ref_name }}-build
           path: Simplidown/bin/Only/net10.0-windows/win-x64/publish/
           if-no-files-found: error
+      - name: Create Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Build ${{ github.run_number }}
+          body: |
+            Run number: ${{ github.run_number }}
+            Triggered by: @${{ github.actor }}
+
+          files: |
+            Simplidown/bin/Only/net10.0-windows/win-x64/publish/Simplidown.exe
