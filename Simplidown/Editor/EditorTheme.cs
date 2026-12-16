@@ -38,6 +38,9 @@ public sealed class EditorTheme
     public Color LinkColor { get; init; }
     public Color HighlightBackground { get; init; }
     public Color HighlightForeground { get; init; }
+    public Color TableBorder { get; init; }
+    public Color TableHeaderBackground { get; init; }
+    public Color TableRowAltBackground { get; init; }
     public Color ScrollbarThumb { get; init; }
     public Color ScrollbarThumbHover { get; init; }
 
@@ -93,6 +96,9 @@ public sealed class EditorTheme
         LinkColor = Color.FromArgb(125, 211, 252),
         HighlightBackground = Color.FromArgb(110, 234, 179, 8),
         HighlightForeground = Color.FromArgb(254, 249, 195),
+        TableBorder = Color.FromArgb(62, 62, 74),
+        TableHeaderBackground = Color.FromArgb(40, 40, 48),
+        TableRowAltBackground = Color.FromArgb(34, 34, 40),
         ScrollbarThumb = Color.FromArgb(72, 72, 84),
         ScrollbarThumbHover = Color.FromArgb(104, 104, 120),
         CalloutNote = new CalloutPalette(
@@ -155,6 +161,9 @@ public sealed class EditorTheme
         LinkColor = Color.FromArgb(2, 132, 199),
         HighlightBackground = Color.FromArgb(140, 253, 224, 71),
         HighlightForeground = Color.FromArgb(32, 34, 42),
+        TableBorder = Color.FromArgb(216, 218, 228),
+        TableHeaderBackground = Color.FromArgb(242, 243, 248),
+        TableRowAltBackground = Color.FromArgb(248, 248, 251),
         ScrollbarThumb = Color.FromArgb(196, 196, 208),
         ScrollbarThumbHover = Color.FromArgb(156, 156, 172),
         CalloutNote = new CalloutPalette(

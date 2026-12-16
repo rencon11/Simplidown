@@ -101,11 +101,52 @@ public sealed class MarkdownEditorControl : Control
         public bool IsFirstOfLogicalLine { get; init; }
         public bool IsRenderedMathBlock { get; init; }
         public int MathBlockEndLine { get; init; } = -1;
+        public bool IsRenderedTable { get; init; }
+        public int TableEndLine { get; init; } = -1;
+        public TableLayout? Table { get; init; }
         public BlockInfo Block { get; init; } = new();
         public List<VisualRun> Runs { get; } = [];
         public Rectangle CheckboxRect { get; set; } = Rectangle.Empty;
         public int FirstSourceIndex { get; set; }
         public int LastSourceIndex { get; set; }
+    }
+
+    private sealed class TableLayout
+    {
+        public int TableX { get; init; }
+        public int TableWidth { get; init; }
+        public int TableHeight { get; init; }
+        public int ColumnCount { get; init; }
+        public int[] ColumnWidths { get; init; } = [];
+        public int[] ColumnOffsets { get; init; } = [];
+        public TableAlignment[] Alignments { get; init; } = [];
+        public List<TableRowLayout> Rows { get; } = [];
+    }
+
+    private sealed class TableRowLayout
+    {
+        public int LineIndex { get; init; }
+        public bool IsHeader { get; init; }
+        public int YOffset { get; init; }
+        public int Height { get; init; }
+        public List<TableCellLayout> Cells { get; } = [];
+    }
+
+    private sealed class TableCellLayout
+    {
+        public int ColumnIndex { get; init; }
+        public int SourceStart { get; init; }
+        public int SourceEnd { get; init; }
+        public List<TableCellLineLayout> Lines { get; } = [];
+    }
+
+    private sealed class TableCellLineLayout
+    {
+        public int YOffset { get; init; }
+        public int Height { get; init; }
+        public float BaselineY { get; init; }
+        public int ContentWidth { get; init; }
+        public List<VisualRun> Runs { get; } = [];
     }
 
     private sealed class VisualRun
@@ -492,6 +533,38 @@ public sealed class MarkdownEditorControl : Control
                     _visualLines.Add(mathVl);
                     y += blockHeight + 8;
                     lineIdx = block.MathBlockEndLine;
+                    continue;
+                }
+            }
+
+            // Collapsed GFM table when caret/selection is outside the table
+            if (!_sourceMode && block.Kind == BlockKind.TableHeader && block.TableEndLine > lineIdx)
+            {
+                bool caretInTable = Document.Caret.Line >= block.TableStartLine && Document.Caret.Line <= block.TableEndLine;
+                bool selInTable = hasSelection && selEnd.Line >= block.TableStartLine && selStart.Line <= block.TableEndLine;
+                if (!caretInTable && !selInTable)
+                {
+                    var tableLayout = BuildTableLayout(measureGraphics, lines, block, baseLeft, contentWidth, baseLineHeight);
+                    y += 8;
+                    var tableVl = new VisualLine
+                    {
+                        LineIndex = lineIdx,
+                        Y = y,
+                        Height = tableLayout.TableHeight,
+                        BaselineY = baseLineHeight,
+                        ContentLeft = baseLeft,
+                        BlockLeft = baseLeft,
+                        IsFirstOfLogicalLine = true,
+                        IsRenderedTable = true,
+                        TableEndLine = block.TableEndLine,
+                        Table = tableLayout,
+                        Block = block,
+                        FirstSourceIndex = 0,
+                        LastSourceIndex = lineText.Length
+                    };
+                    _visualLines.Add(tableVl);
+                    y += tableLayout.TableHeight + 10;
+                    lineIdx = block.TableEndLine;
                     continue;
                 }
             }
@@ -973,6 +1046,427 @@ public sealed class MarkdownEditorControl : Control
         }
     }
 
+    private TableLayout BuildTableLayout(
+        Graphics measureGraphics,
+        IReadOnlyList<string> lines,
+        BlockInfo headerBlock,
+        int baseLeft,
+        int contentWidth,
+        int baseLineHeight)
+    {
+        const int cellPadX = 14;
+        const int cellPadY = 7;
+        const int minNaturalColWidth = 60;
+
+        int tableStart = headerBlock.TableStartLine;
+        int tableEnd = headerBlock.TableEndLine;
+        TableAlignment[] alignments = headerBlock.TableAlignments ?? [TableAlignment.Left];
+        int colCount = Math.Max(1, alignments.Length);
+
+        // Collect logical rows: header + body rows (skip delimiter row at tableStart + 1)
+        var rawRows = new List<(int LineIndex, bool IsHeader, TableCellSpan[] Cells, List<RenderSegment>[] Segments)>();
+        for (int lineIdx = tableStart; lineIdx <= tableEnd; lineIdx++)
+        {
+            if (lineIdx == tableStart + 1) continue; // delimiter row
+            bool isHeader = lineIdx == tableStart;
+            string rawLine = lines[lineIdx];
+
+            MarkdownParser.TrySplitTableRow(rawLine, out var parsed);
+            var cells = new TableCellSpan[colCount];
+            var segs = new List<RenderSegment>[colCount];
+            for (int c = 0; c < colCount; c++)
+            {
+                cells[c] = c < parsed.Count
+                    ? parsed[c]
+                    : new TableCellSpan(string.Empty, rawLine.Length, rawLine.Length);
+                segs[c] = MarkdownParser.BuildTableCellSegments(cells[c].Text, isHeader);
+            }
+            rawRows.Add((lineIdx, isHeader, cells, segs));
+        }
+
+        // Measure natural column widths
+        int[] naturalWidths = new int[colCount];
+        for (int c = 0; c < colCount; c++)
+            naturalWidths[c] = minNaturalColWidth;
+
+        Font baseFont = GetFont(0, InlineStyleFlags.None);
+        foreach (var (_, _, _, segs) in rawRows)
+        {
+            for (int c = 0; c < colCount; c++)
+            {
+                int cellW = 0;
+                foreach (var seg in segs[c])
+                {
+                    if (seg.IsAtomic && seg.IsMath)
+                    {
+                        float mathSizePt = baseFont.SizeInPoints * (seg.IsDisplayMath ? 1.12f : 1.04f);
+                        var mathBox = LatexMathRenderer.Layout(measureGraphics, seg.MathLatex ?? seg.DisplayText, mathSizePt, seg.IsDisplayMath);
+                        cellW += (int)MathF.Ceiling(mathBox.Width) + 8;
+                    }
+                    else
+                    {
+                        Font segFont = GetFont(0, seg.Style);
+                        bool isCodePill = (seg.Style & InlineStyleFlags.Code) != 0;
+                        cellW += MeasureTextSize(measureGraphics, seg.DisplayText, segFont).Width + (isCodePill ? 8 : 0);
+                    }
+                }
+                naturalWidths[c] = Math.Max(naturalWidths[c], cellW + cellPadX * 2);
+            }
+        }
+
+        // Fit columns into contentWidth
+        int[] colWidths = new int[colCount];
+        int totalNatural = 0;
+        for (int c = 0; c < colCount; c++) totalNatural += naturalWidths[c];
+
+        if (totalNatural <= contentWidth)
+        {
+            Array.Copy(naturalWidths, colWidths, colCount);
+        }
+        else
+        {
+            int minFitWidth = Math.Min(48, Math.Max(24, contentWidth / colCount));
+            int assigned = 0;
+            for (int c = 0; c < colCount; c++)
+            {
+                colWidths[c] = Math.Max(minFitWidth, (int)Math.Floor((double)naturalWidths[c] / totalNatural * contentWidth));
+                assigned += colWidths[c];
+            }
+
+            // Adjust rounding / minimum-width overflow so total equals contentWidth
+            int diff = contentWidth - assigned;
+            if (diff > 0)
+            {
+                for (int c = 0; c < colCount && diff > 0; c++)
+                {
+                    colWidths[c]++;
+                    diff--;
+                }
+            }
+            else if (diff < 0)
+            {
+                int excess = -diff;
+                while (excess > 0)
+                {
+                    int widest = -1;
+                    for (int c = 0; c < colCount; c++)
+                    {
+                        if (colWidths[c] > minFitWidth && (widest < 0 || colWidths[c] > colWidths[widest]))
+                            widest = c;
+                    }
+                    if (widest < 0) break;
+                    colWidths[widest]--;
+                    excess--;
+                }
+            }
+        }
+
+        int[] colOffsets = new int[colCount];
+        int tableWidth = 0;
+        for (int c = 0; c < colCount; c++)
+        {
+            colOffsets[c] = tableWidth;
+            tableWidth += colWidths[c];
+        }
+
+        float baseAscent = GetFontBaselineOffset(baseFont, baseLineHeight);
+        int currentY = 0;
+        var tableRows = new List<TableRowLayout>(rawRows.Count);
+
+        foreach (var (lineIdx, isHeader, cells, segs) in rawRows)
+        {
+            var cellLayouts = new List<TableCellLayout>(colCount);
+            int maxCellContentHeight = baseLineHeight;
+
+            for (int c = 0; c < colCount; c++)
+            {
+                int innerWidth = Math.Max(16, colWidths[c] - cellPadX * 2);
+                var cellLines = LayoutTableCellLines(measureGraphics, segs[c], innerWidth, baseFont, baseLineHeight, baseAscent, cellPadY);
+
+                int cellContentHeight = 0;
+                foreach (var cl in cellLines)
+                    cellContentHeight += cl.Height;
+                if (cellContentHeight > maxCellContentHeight)
+                    maxCellContentHeight = cellContentHeight;
+
+                // Align each wrapped line horizontally within the cell
+                int cellLeft = baseLeft + colOffsets[c];
+                TableAlignment align = c < alignments.Length ? alignments[c] : TableAlignment.Left;
+                foreach (var cl in cellLines)
+                {
+                    int alignOffset = align switch
+                    {
+                        TableAlignment.Center => cellLeft + cellPadX + Math.Max(0, (innerWidth - cl.ContentWidth) / 2),
+                        TableAlignment.Right => cellLeft + cellPadX + Math.Max(0, innerWidth - cl.ContentWidth),
+                        _ => cellLeft + cellPadX
+                    };
+                    foreach (var run in cl.Runs)
+                    {
+                        run.X += alignOffset;
+                    }
+                }
+
+                var cellLayout = new TableCellLayout
+                {
+                    ColumnIndex = c,
+                    SourceStart = cells[c].SourceStart,
+                    SourceEnd = cells[c].SourceEnd
+                };
+                cellLayout.Lines.AddRange(cellLines);
+                cellLayouts.Add(cellLayout);
+            }
+
+            int rowHeight = Math.Max(baseLineHeight + cellPadY * 2, maxCellContentHeight + cellPadY * 2);
+            var rowLayout = new TableRowLayout
+            {
+                LineIndex = lineIdx,
+                IsHeader = isHeader,
+                YOffset = currentY,
+                Height = rowHeight
+            };
+            rowLayout.Cells.AddRange(cellLayouts);
+            tableRows.Add(rowLayout);
+            currentY += rowHeight;
+        }
+
+        var layout = new TableLayout
+        {
+            TableX = baseLeft,
+            TableWidth = tableWidth,
+            TableHeight = currentY,
+            ColumnCount = colCount,
+            ColumnWidths = colWidths,
+            ColumnOffsets = colOffsets,
+            Alignments = alignments
+        };
+        layout.Rows.AddRange(tableRows);
+        return layout;
+    }
+
+    private List<TableCellLineLayout> LayoutTableCellLines(
+        Graphics measureGraphics,
+        List<RenderSegment> segments,
+        int maxWidth,
+        Font baseFont,
+        int baseLineHeight,
+        float baseAscent,
+        int startYOffset)
+    {
+        var result = new List<TableCellLineLayout>();
+        if (segments.Count == 0)
+            return result;
+
+        var currentRuns = new List<VisualRun>();
+        int currentX = 0;
+        int currentY = startYOffset;
+
+        void FlushLine()
+        {
+            var line = FinalizeTableCellLine(currentRuns, currentX, currentY, baseLineHeight, baseAscent);
+            result.Add(line);
+            currentY += line.Height;
+            currentRuns = [];
+            currentX = 0;
+        }
+
+        foreach (var seg in segments)
+        {
+            if (seg.IsAtomic && seg.IsMath)
+            {
+                float mathSizePt = baseFont.SizeInPoints * (seg.IsDisplayMath ? 1.12f : 1.04f);
+                var mathBox = LatexMathRenderer.Layout(measureGraphics, seg.MathLatex ?? seg.DisplayText, mathSizePt, seg.IsDisplayMath);
+                int padX = 4;
+                int padY = 2;
+                int w = (int)MathF.Ceiling(mathBox.Width) + padX * 2;
+                int h = (int)MathF.Ceiling(mathBox.Height) + padY * 2;
+
+                if (currentRuns.Count > 0 && currentX + w > maxWidth)
+                {
+                    FlushLine();
+                }
+
+                currentRuns.Add(new VisualRun
+                {
+                    X = currentX,
+                    Width = w,
+                    Height = h,
+                    BaselineOffset = mathBox.Ascent + padY,
+                    SourceStart = seg.SourceStart,
+                    SourceLength = seg.SourceLength,
+                    Text = seg.DisplayText,
+                    Style = seg.Style,
+                    Font = baseFont,
+                    IsAtomic = true,
+                    IsMath = true,
+                    IsDisplayMath = seg.IsDisplayMath,
+                    MathLayout = mathBox
+                });
+                currentX += w;
+                continue;
+            }
+
+            Font segFont = GetFont(0, seg.Style);
+            int segFontHeight = MeasureTextSize(measureGraphics, "あAg", segFont).Height;
+            float segBaselineOffset = GetFontBaselineOffset(segFont, segFontHeight);
+            bool isInlineCodePill = (seg.Style & InlineStyleFlags.Code) != 0;
+            int extraPad = isInlineCodePill ? 8 : 0;
+
+            int offset = 0;
+            while (offset < seg.DisplayText.Length)
+            {
+                int remainingWidth = Math.Max(16, maxWidth - currentX);
+                int fitLen = FindFittingLength(measureGraphics, seg.DisplayText, offset, segFont, remainingWidth - extraPad);
+                if (fitLen == 0)
+                {
+                    if (currentRuns.Count > 0)
+                    {
+                        FlushLine();
+                        continue;
+                    }
+                    fitLen = 1;
+                }
+
+                string chunk = seg.DisplayText.Substring(offset, fitLen);
+                int chunkWidth = MeasureTextSize(measureGraphics, chunk, segFont).Width + extraPad;
+
+                currentRuns.Add(new VisualRun
+                {
+                    X = currentX,
+                    Width = chunkWidth,
+                    Height = segFontHeight,
+                    BaselineOffset = segBaselineOffset,
+                    SourceStart = seg.SourceStart + offset,
+                    SourceLength = fitLen,
+                    Text = chunk,
+                    Style = seg.Style,
+                    Font = segFont,
+                    LinkUrl = seg.LinkUrl
+                });
+
+                currentX += chunkWidth;
+                offset += fitLen;
+
+                if (offset < seg.DisplayText.Length)
+                {
+                    FlushLine();
+                }
+            }
+        }
+
+        if (currentRuns.Count > 0)
+        {
+            FlushLine();
+        }
+
+        return result;
+    }
+
+    private static TableCellLineLayout FinalizeTableCellLine(
+        List<VisualRun> runs,
+        int contentWidth,
+        int yOffset,
+        int baseLineHeight,
+        float baseAscent)
+    {
+        float maxAscent = baseAscent;
+        float maxDescent = Math.Max(0f, baseLineHeight - baseAscent);
+
+        foreach (var run in runs)
+        {
+            if (run.IsMath && run.MathLayout != null)
+            {
+                maxAscent = Math.Max(maxAscent, run.MathLayout.Ascent + 2f);
+                maxDescent = Math.Max(maxDescent, run.MathLayout.Descent + 2f);
+            }
+            else
+            {
+                maxAscent = Math.Max(maxAscent, run.BaselineOffset);
+                maxDescent = Math.Max(maxDescent, Math.Max(0f, run.Height - run.BaselineOffset));
+            }
+        }
+
+        int lineHeight = Math.Max(baseLineHeight + 2, (int)MathF.Ceiling(maxAscent + maxDescent) + 2);
+        var line = new TableCellLineLayout
+        {
+            YOffset = yOffset,
+            Height = lineHeight,
+            BaselineY = maxAscent + 1f,
+            ContentWidth = contentWidth
+        };
+        line.Runs.AddRange(runs);
+        return line;
+    }
+
+    private void DrawRenderedTable(Graphics g, VisualLine vl, int drawY)
+    {
+        var table = vl.Table;
+        if (table == null || table.Rows.Count == 0 || table.TableWidth <= 0 || table.TableHeight <= 0)
+            return;
+
+        var tableRect = new Rectangle(table.TableX, drawY, table.TableWidth, table.TableHeight);
+        using var clipPath = CreateRoundedRect(tableRect, 6);
+        var state = g.Save();
+        g.SetClip(clipPath, CombineMode.Intersect);
+
+        // Row backgrounds (header + subtle zebra striping)
+        for (int r = 0; r < table.Rows.Count; r++)
+        {
+            var row = table.Rows[r];
+            if (row.IsHeader)
+            {
+                using var headerBg = new SolidBrush(_theme.TableHeaderBackground);
+                g.FillRectangle(headerBg, table.TableX, drawY + row.YOffset, table.TableWidth, row.Height);
+            }
+            else if (r % 2 == 0)
+            {
+                using var altBg = new SolidBrush(_theme.TableRowAltBackground);
+                g.FillRectangle(altBg, table.TableX, drawY + row.YOffset, table.TableWidth, row.Height);
+            }
+        }
+
+        // Crisp 1px inner grid lines
+        var prevSmooth = g.SmoothingMode;
+        g.SmoothingMode = SmoothingMode.None;
+        using (var borderPen = new Pen(_theme.TableBorder, 1f))
+        {
+            for (int r = 1; r < table.Rows.Count; r++)
+            {
+                int lineY = drawY + table.Rows[r].YOffset;
+                g.DrawLine(borderPen, table.TableX, lineY, table.TableX + table.TableWidth, lineY);
+            }
+            for (int c = 1; c < table.ColumnCount; c++)
+            {
+                int lineX = table.TableX + table.ColumnOffsets[c];
+                g.DrawLine(borderPen, lineX, drawY, lineX, drawY + table.TableHeight);
+            }
+        }
+        g.SmoothingMode = prevSmooth;
+
+        // Cell text and inline runs
+        foreach (var row in table.Rows)
+        {
+            foreach (var cell in row.Cells)
+            {
+                foreach (var cellLine in cell.Lines)
+                {
+                    int lineDrawY = drawY + row.YOffset + cellLine.YOffset;
+                    foreach (var run in cellLine.Runs)
+                    {
+                        DrawRunAtBaseline(g, vl, run, lineDrawY, cellLine.BaselineY, cellLine.Height);
+                    }
+                }
+            }
+        }
+
+        g.Restore(state);
+
+        // Outer rounded border
+        var borderRect = new Rectangle(tableRect.X, tableRect.Y, Math.Max(1, tableRect.Width - 1), Math.Max(1, tableRect.Height - 1));
+        using var outerPath = CreateRoundedRect(borderRect, 6);
+        using var outerPen = new Pen(_theme.TableBorder, 1f);
+        g.DrawPath(outerPen, outerPath);
+    }
+
     private static Size MeasureTextSize(Graphics g, string text, Font font)
     {
         if (string.IsNullOrEmpty(text))
@@ -1229,15 +1723,55 @@ public sealed class MarkdownEditorControl : Control
                 break;
         }
 
-        return HitTestVisualLine(target, clientPoint.X);
+        return HitTestVisualLine(target, clientPoint.X, docY);
     }
 
-    private TextPosition HitTestVisualLine(VisualLine vl, int x)
+    private TextPosition HitTestVisualLine(VisualLine vl, int x, int? docY = null, int verticalDirection = 0)
     {
         if (vl.IsRenderedMathBlock)
         {
             int targetLine = Math.Min(vl.LineIndex + 1, Math.Max(vl.LineIndex, vl.MathBlockEndLine));
             return new TextPosition(targetLine, 0);
+        }
+
+        if (vl.IsRenderedTable && vl.Table != null && vl.Table.Rows.Count > 0)
+        {
+            var table = vl.Table;
+            TableRowLayout targetRow;
+            if (docY.HasValue)
+            {
+                int relY = docY.Value - vl.Y;
+                targetRow = table.Rows[0];
+                foreach (var row in table.Rows)
+                {
+                    if (relY >= row.YOffset)
+                        targetRow = row;
+                    else
+                        break;
+                }
+            }
+            else if (verticalDirection < 0)
+            {
+                targetRow = table.Rows[^1];
+            }
+            else
+            {
+                targetRow = table.Rows[0];
+            }
+
+            int colIdx = 0;
+            for (int c = 0; c < table.ColumnCount; c++)
+            {
+                int colLeft = table.TableX + table.ColumnOffsets[c];
+                if (x >= colLeft)
+                    colIdx = c;
+                else
+                    break;
+            }
+
+            colIdx = Math.Clamp(colIdx, 0, targetRow.Cells.Count - 1);
+            var cell = targetRow.Cells[colIdx];
+            return new TextPosition(targetRow.LineIndex, cell.SourceStart);
         }
 
         if (vl.Runs.Count == 0)
@@ -1325,6 +1859,11 @@ public sealed class MarkdownEditorControl : Control
             // Block decorations
             if (!_sourceMode)
             {
+                if (vl.IsRenderedTable && vl.Table != null)
+                {
+                    DrawRenderedTable(g, vl, drawY);
+                    continue;
+                }
                 DrawBlockDecorations(g, vl, baseLeft, contentWidth, drawY, isActiveLine);
             }
 
@@ -1487,15 +2026,20 @@ public sealed class MarkdownEditorControl : Control
 
     private void DrawVisualRun(Graphics g, VisualLine vl, VisualRun run, int drawY)
     {
+        DrawRunAtBaseline(g, vl, run, drawY, vl.BaselineY, vl.Height);
+    }
+
+    private void DrawRunAtBaseline(Graphics g, VisualLine vl, VisualRun run, int drawY, float baselineY, int lineHeight)
+    {
         if (run.IsMath && run.MathLayout != null)
         {
             Color mathFg = ResolveRunColor(vl, run);
             int padX = vl.IsRenderedMathBlock ? 8 : 4;
-            LatexMathRenderer.Draw(g, run.MathLayout, run.X + padX, drawY + vl.BaselineY, mathFg);
+            LatexMathRenderer.Draw(g, run.MathLayout, run.X + padX, drawY + baselineY, mathFg);
             return;
         }
 
-        int textY = (int)MathF.Round(drawY + vl.BaselineY - run.BaselineOffset);
+        int textY = (int)MathF.Round(drawY + baselineY - run.BaselineOffset);
 
         if (run.IsCheckbox)
         {
@@ -1556,7 +2100,7 @@ public sealed class MarkdownEditorControl : Control
 
         if (run.IsImeComposition && run.Width > 0)
         {
-            int underlineY = Math.Min(drawY + vl.Height - 2, textY + run.Height - 1);
+            int underlineY = Math.Min(drawY + lineHeight - 2, textY + run.Height - 1);
             switch (run.ImeAttr)
             {
                 case ImeHelper.ATTR_TARGET_CONVERTED:
@@ -1827,6 +2371,28 @@ public sealed class MarkdownEditorControl : Control
         foreach (var vl in _visualLines)
         {
             if (docY < vl.Y || docY > vl.Y + vl.Height) continue;
+            if (vl.IsRenderedTable && vl.Table != null)
+            {
+                int relY = docY - vl.Y;
+                foreach (var row in vl.Table.Rows)
+                {
+                    if (relY < row.YOffset || relY > row.YOffset + row.Height) continue;
+                    int rowRelY = relY - row.YOffset;
+                    foreach (var cell in row.Cells)
+                    {
+                        foreach (var cellLine in cell.Lines)
+                        {
+                            if (rowRelY < cellLine.YOffset || rowRelY > cellLine.YOffset + cellLine.Height) continue;
+                            foreach (var run in cellLine.Runs)
+                            {
+                                if (!string.IsNullOrEmpty(run.LinkUrl) && clientPt.X >= run.X && clientPt.X <= run.X + run.Width)
+                                    return run.LinkUrl;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             foreach (var run in vl.Runs)
             {
                 if (!string.IsNullOrEmpty(run.LinkUrl) && clientPt.X >= run.X && clientPt.X <= run.X + run.Width)
@@ -2076,7 +2642,7 @@ public sealed class MarkdownEditorControl : Control
             return;
         }
 
-        TextPosition nextPos = HitTestVisualLine(_visualLines[targetIdx], _desiredCaretX);
+        TextPosition nextPos = HitTestVisualLine(_visualLines[targetIdx], _desiredCaretX, verticalDirection: direction);
         int savedX = _desiredCaretX;
         Document.SetCaret(nextPos, extendSelection);
         _desiredCaretX = savedX;

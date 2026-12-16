@@ -14,8 +14,20 @@ public enum BlockKind
     CodeFence,
     CodeBlockLine,
     MathFence,
-    MathBlockLine
+    MathBlockLine,
+    TableHeader,
+    TableDelimiter,
+    TableRow
 }
+
+public enum TableAlignment
+{
+    Left,
+    Center,
+    Right
+}
+
+public readonly record struct TableCellSpan(string Text, int SourceStart, int SourceEnd);
 
 public enum CalloutKind
 {
@@ -50,6 +62,9 @@ public sealed class BlockInfo
     public bool IsMathFenceOpen { get; init; }
     public int MathBlockStartLine { get; set; } = -1;
     public int MathBlockEndLine { get; set; } = -1;
+    public int TableStartLine { get; set; } = -1;
+    public int TableEndLine { get; set; } = -1;
+    public TableAlignment[]? TableAlignments { get; init; }
 }
 
 [Flags]
@@ -130,6 +145,9 @@ public static partial class MarkdownParser
 
     [GeneratedRegex(@"^\s*\$\$\s*$")]
     private static partial Regex MathFenceRegex();
+
+    [GeneratedRegex(@"^:?-{1,}:?$")]
+    private static partial Regex TableDelimiterCellRegex();
 
     public static BlockInfo[] ParseBlocks(IReadOnlyList<string> lines)
     {
@@ -228,6 +246,47 @@ public static partial class MarkdownParser
                     MathBlockStartLine = mathStartLine,
                     MathBlockEndLine = lines.Count - 1
                 };
+                continue;
+            }
+
+            // Detect GFM pipe table: header line + delimiter line + 0 or more body rows
+            if (i + 1 < lines.Count &&
+                TryParseTableHeaderAndDelimiter(line, lines[i + 1], out var alignments))
+            {
+                activeCallout = CalloutKind.None;
+                int tableStart = i;
+                int tableEnd = i + 1;
+                while (tableEnd + 1 < lines.Count && CanBeTableBodyRow(lines[tableEnd + 1]))
+                {
+                    tableEnd++;
+                }
+
+                result[tableStart] = new BlockInfo
+                {
+                    Kind = BlockKind.TableHeader,
+                    TableStartLine = tableStart,
+                    TableEndLine = tableEnd,
+                    TableAlignments = alignments
+                };
+                result[tableStart + 1] = new BlockInfo
+                {
+                    Kind = BlockKind.TableDelimiter,
+                    TableStartLine = tableStart,
+                    TableEndLine = tableEnd,
+                    TableAlignments = alignments
+                };
+                for (int r = tableStart + 2; r <= tableEnd; r++)
+                {
+                    result[r] = new BlockInfo
+                    {
+                        Kind = BlockKind.TableRow,
+                        TableStartLine = tableStart,
+                        TableEndLine = tableEnd,
+                        TableAlignments = alignments
+                    };
+                }
+
+                i = tableEnd;
                 continue;
             }
 
@@ -713,6 +772,59 @@ public static partial class MarkdownParser
             return segments;
         }
 
+        if (block.Kind == BlockKind.TableDelimiter)
+        {
+            segments.Add(new RenderSegment
+            {
+                SourceStart = 0,
+                SourceLength = line.Length,
+                DisplayText = line,
+                Style = InlineStyleFlags.Syntax
+            });
+            return segments;
+        }
+
+        if (block.Kind is BlockKind.TableHeader or BlockKind.TableRow)
+        {
+            var pipeIndices = FindTablePipeIndices(line);
+            InlineStyleFlags cellStyle = block.Kind == BlockKind.TableHeader
+                ? InlineStyleFlags.Bold
+                : InlineStyleFlags.None;
+            int pos = 0;
+            foreach (int pipeIdx in pipeIndices)
+            {
+                if (pipeIdx > pos)
+                {
+                    segments.Add(new RenderSegment
+                    {
+                        SourceStart = pos,
+                        SourceLength = pipeIdx - pos,
+                        DisplayText = line.Substring(pos, pipeIdx - pos),
+                        Style = cellStyle
+                    });
+                }
+                segments.Add(new RenderSegment
+                {
+                    SourceStart = pipeIdx,
+                    SourceLength = 1,
+                    DisplayText = "|",
+                    Style = InlineStyleFlags.Syntax
+                });
+                pos = pipeIdx + 1;
+            }
+            if (pos < line.Length)
+            {
+                segments.Add(new RenderSegment
+                {
+                    SourceStart = pos,
+                    SourceLength = line.Length - pos,
+                    DisplayText = line[pos..],
+                    Style = cellStyle
+                });
+            }
+            return segments;
+        }
+
         int contentStart = 0;
         InlineStyleFlags baseLineStyle = InlineStyleFlags.None;
 
@@ -969,5 +1081,234 @@ public static partial class MarkdownParser
             1 => "◦ ",
             _ => "▪ "
         };
+    }
+
+    public static bool TryParseTableHeaderAndDelimiter(string headerLine, string delimiterLine, out TableAlignment[] alignments)
+    {
+        alignments = [];
+        if (string.IsNullOrWhiteSpace(headerLine) || string.IsNullOrWhiteSpace(delimiterLine))
+            return false;
+        if (CodeFenceRegex().IsMatch(headerLine) || MathFenceRegex().IsMatch(headerLine) ||
+            HeadingRegex().IsMatch(headerLine) || HorizontalRuleRegex().IsMatch(headerLine) ||
+            BlockquoteRegex().IsMatch(headerLine))
+            return false;
+
+        if (!TrySplitTableRow(headerLine, out var headerCells))
+            return false;
+        if (!TryParseTableDelimiter(delimiterLine, out alignments))
+            return false;
+
+        return headerCells.Count == alignments.Length && alignments.Length > 0;
+    }
+
+    public static bool TryParseTableDelimiter(string line, out TableAlignment[] alignments)
+    {
+        alignments = [];
+        if (!TrySplitTableRow(line, out var cells) || cells.Count == 0)
+            return false;
+
+        var result = new TableAlignment[cells.Count];
+        for (int i = 0; i < cells.Count; i++)
+        {
+            string s = cells[i].Text;
+            if (!TableDelimiterCellRegex().IsMatch(s))
+                return false;
+
+            bool leftColon = s.StartsWith(':');
+            bool rightColon = s.EndsWith(':');
+            result[i] = (leftColon, rightColon) switch
+            {
+                (true, true) => TableAlignment.Center,
+                (false, true) => TableAlignment.Right,
+                _ => TableAlignment.Left
+            };
+        }
+
+        alignments = result;
+        return true;
+    }
+
+    private static bool CanBeTableBodyRow(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+            return false;
+        if (CodeFenceRegex().IsMatch(line) || MathFenceRegex().IsMatch(line) ||
+            HeadingRegex().IsMatch(line) || HorizontalRuleRegex().IsMatch(line) ||
+            BlockquoteRegex().IsMatch(line))
+            return false;
+        return TrySplitTableRow(line, out _);
+    }
+
+    public static bool TrySplitTableRow(string line, out List<TableCellSpan> cells)
+    {
+        cells = [];
+        if (string.IsNullOrWhiteSpace(line))
+            return false;
+
+        var pipes = FindTablePipeIndices(line);
+        if (pipes.Count == 0)
+            return false;
+
+        int trimStart = 0;
+        while (trimStart < line.Length && char.IsWhiteSpace(line[trimStart])) trimStart++;
+        int trimEnd = line.Length;
+        while (trimEnd > trimStart && char.IsWhiteSpace(line[trimEnd - 1])) trimEnd--;
+
+        bool hasLeadingPipe = pipes[0] == trimStart;
+        bool hasTrailingPipe = pipes[^1] == trimEnd - 1;
+
+        if (hasLeadingPipe && hasTrailingPipe && pipes.Count == 1)
+            return false;
+
+        int startPipeIdx = hasLeadingPipe ? 1 : 0;
+        int endPipeCount = hasTrailingPipe ? pipes.Count - 1 : pipes.Count;
+
+        int segStart = hasLeadingPipe ? pipes[0] + 1 : trimStart;
+        for (int p = startPipeIdx; p < endPipeCount; p++)
+        {
+            int pipeIdx = pipes[p];
+            cells.Add(CreateTableCellSpan(line, segStart, pipeIdx));
+            segStart = pipeIdx + 1;
+        }
+
+        int finalEnd = hasTrailingPipe ? pipes[^1] : trimEnd;
+        cells.Add(CreateTableCellSpan(line, segStart, finalEnd));
+
+        return cells.Count > 0;
+    }
+
+    private static TableCellSpan CreateTableCellSpan(string line, int rawStart, int rawEnd)
+    {
+        int s = rawStart;
+        int e = rawEnd;
+        while (s < e && char.IsWhiteSpace(line[s])) s++;
+        while (e > s && char.IsWhiteSpace(line[e - 1])) e--;
+
+        if (s >= e)
+        {
+            int anchor = Math.Clamp(rawStart < rawEnd ? rawStart + 1 : rawStart, rawStart, rawEnd);
+            return new TableCellSpan(string.Empty, anchor, anchor);
+        }
+
+        string raw = line.Substring(s, e - s);
+        string text = UnescapeTableCell(raw);
+        return new TableCellSpan(text, s, e);
+    }
+
+    private static string UnescapeTableCell(string raw)
+    {
+        if (!raw.Contains("\\|", StringComparison.Ordinal))
+            return raw;
+
+        var chars = new List<char>(raw.Length);
+        bool inCode = false;
+        for (int i = 0; i < raw.Length; i++)
+        {
+            char c = raw[i];
+            if (c == '`')
+            {
+                inCode = !inCode;
+                chars.Add(c);
+                continue;
+            }
+            if (!inCode && c == '\\' && i + 1 < raw.Length && raw[i + 1] == '|')
+            {
+                chars.Add('|');
+                i++;
+                continue;
+            }
+            chars.Add(c);
+        }
+        return new string(chars.ToArray());
+    }
+
+    private static List<int> FindTablePipeIndices(string line)
+    {
+        var indices = new List<int>();
+        bool inCode = false;
+        for (int i = 0; i < line.Length; i++)
+        {
+            char c = line[i];
+            if (c == '`')
+            {
+                inCode = !inCode;
+                continue;
+            }
+            if (!inCode && c == '|' && !IsEscaped(line, i))
+            {
+                indices.Add(i);
+            }
+        }
+        return indices;
+    }
+
+    public static List<RenderSegment> BuildTableCellSegments(string cellText, bool isHeader)
+    {
+        var segments = new List<RenderSegment>();
+        if (string.IsNullOrEmpty(cellText))
+            return segments;
+
+        InlineStyleFlags baseStyle = isHeader ? InlineStyleFlags.Bold : InlineStyleFlags.None;
+        var spans = ParseInlines(cellText, 0);
+        int cursor = 0;
+
+        foreach (var span in spans)
+        {
+            if (span.Start > cursor)
+            {
+                segments.Add(new RenderSegment
+                {
+                    SourceStart = cursor,
+                    SourceLength = span.Start - cursor,
+                    DisplayText = cellText.Substring(cursor, span.Start - cursor),
+                    Style = baseStyle
+                });
+            }
+
+            int innerStart = span.Start + span.OpenMarkerLength;
+            int innerLength = span.Length - span.OpenMarkerLength - span.CloseMarkerLength;
+
+            if ((span.Style & InlineStyleFlags.Math) != 0)
+            {
+                string latex = cellText.Substring(innerStart, innerLength).Trim();
+                segments.Add(new RenderSegment
+                {
+                    SourceStart = span.Start,
+                    SourceLength = span.Length,
+                    DisplayText = latex,
+                    Style = span.Style | baseStyle,
+                    IsAtomic = true,
+                    IsMath = true,
+                    IsDisplayMath = span.IsDisplayMath,
+                    MathLatex = latex
+                });
+            }
+            else if (innerLength > 0)
+            {
+                segments.Add(new RenderSegment
+                {
+                    SourceStart = innerStart,
+                    SourceLength = innerLength,
+                    DisplayText = cellText.Substring(innerStart, innerLength),
+                    Style = span.Style | baseStyle,
+                    LinkUrl = span.LinkUrl
+                });
+            }
+
+            cursor = span.End;
+        }
+
+        if (cursor < cellText.Length)
+        {
+            segments.Add(new RenderSegment
+            {
+                SourceStart = cursor,
+                SourceLength = cellText.Length - cursor,
+                DisplayText = cellText[cursor..],
+                Style = baseStyle
+            });
+        }
+
+        return segments;
     }
 }
